@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Real-Time Operations Gateway</title>
+<style>
+  :root {
+    --bg: #0f1215; --panel: #171b20; --line: #262c33; --text: #d8dde3;
+    --muted: #7d8792; --accent: #4fb3a9; --warn: #e0a64a; --err: #e06a5f;
+    --mono: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 18px 28px; border-bottom: 1px solid var(--line);
+           display: flex; align-items: baseline; gap: 14px; }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .02em; }
+  header span { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; gap: 20px;
+         padding: 20px 28px; max-width: 1200px; }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+            padding: 16px 18px; display: flex; flex-direction: column; min-height: 0; }
+  h2 { margin: 0 0 14px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em;
+       color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; }
+  .status { font-family: var(--mono); text-transform: none; letter-spacing: 0; }
+  .status::before { content: "●"; margin-right: 6px; }
+  .on { color: var(--accent); } .off { color: var(--err); } .wait { color: var(--warn); }
+  dl { margin: 0; display: grid; grid-template-columns: 1fr auto; row-gap: 8px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-family: var(--mono); text-align: right; font-variant-numeric: tabular-nums; }
+  dd.big { font-size: 22px; color: #fff; }
+  canvas { width: 100%; height: 70px; margin-top: 16px; border-top: 1px solid var(--line); padding-top: 8px; }
+  .caption { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  input, select, button { font: inherit; color: var(--text); background: var(--bg);
+                          border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px; }
+  input:focus, select:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  input.grow { flex: 1; min-width: 120px; }
+  button { cursor: pointer; background: #1f262d; }
+  button.primary { background: var(--accent); color: #0b1413; border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  #log { flex: 1; min-height: 320px; max-height: 60vh; overflow-y: auto; margin: 4px 0 10px;
+         background: var(--bg); border: 1px solid var(--line); border-radius: 4px;
+         padding: 10px 12px; font-family: var(--mono); font-size: 13px; }
+  .msg { padding: 2px 0; white-space: pre-wrap; word-break: break-word; }
+  .msg .t { color: var(--muted); } .msg .r { color: var(--warn); } .msg .s { color: var(--accent); }
+  .msg.sys { color: var(--muted); font-style: italic; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Real-Time Operations Gateway</h1>
+  <span>SSE-телеметрія · WebSocket-зв'язок операторів</span>
+</header>
+
+<main>
+  <!-- Панель телеметрії (SSE) -->
+  <section>
+    <h2>Телеметрія сервера <span id="sse-status" class="status wait">підключення…</span></h2>
+    <dl>
+      <dt>Горутини</dt>      <dd id="m-gor" class="big">—</dd>
+      <dt>Пам'ять (alloc)</dt><dd id="m-alloc" class="big">—</dd>
+      <dt>Пам'ять (sys)</dt>  <dd id="m-sys">—</dd>
+      <dt>Цикли GC</dt>       <dd id="m-gc">—</dd>
+      <dt>Час сервера</dt>    <dd id="m-time">—</dd>
+    </dl>
+    <canvas id="chart" width="600" height="120"></canvas>
+    <div class="caption">alloc, KB — останні 60 с</div>
+  </section>
+
+  <!-- Пульт оперативного зв'язку (WebSocket) -->
+  <section>
+    <h2>Пульт оперативного зв'язку <span id="ws-status" class="status off">відключено</span></h2>
+    <div class="row">
+      <select id="room" title="Кімната">
+        <option value="general">general — загальний чат</option>
+        <option value="alerts">alerts — термінові аварії</option>
+        <option value="ops">ops — планові роботи</option>
+      </select>
+      <input id="name" class="grow" placeholder="Ваше ім'я (необов'язково)" maxlength="32">
+      <button id="connect" class="primary">Підключитися</button>
+      <button id="disconnect" disabled>Відключитися</button>
+    </div>
+    <div id="log"></div>
+    <form id="send-form" class="row">
+      <input id="text" class="grow" placeholder="Повідомлення…" autocomplete="off" disabled>
+      <button id="send" class="primary" disabled>Надіслати</button>
+    </form>
+  </section>
+</main>
+
+<script>
+// ---------- SSE ----------
+const $ = id => document.getElementById(id);
+const allocHistory = [];
+
+function setStatus(el, cls, text) { el.className = 'status ' + cls; el.textContent = text; }
+
+const es = new EventSource('/api/v1/metrics/stream');
+es.onopen = () => setStatus($('sse-status'), 'on', 'потік активний');
+es.onerror = () => setStatus($('sse-status'), 'wait', 'перепідключення…'); // EventSource перепідключається сам
+es.onmessage = e => {
+  const m = JSON.parse(e.data);
+  $('m-gor').textContent = m.goroutines;
+  $('m-alloc').textContent = m.alloc_kb.toLocaleString('uk') + ' KB';
+  $('m-sys').textContent = m.sys_kb.toLocaleString('uk') + ' KB';
+  $('m-gc').textContent = m.num_gc;
+  $('m-time').textContent = new Date(m.time).toLocaleTimeString('uk');
+  allocHistory.push(m.alloc_kb);
+  if (allocHistory.length > 60) allocHistory.shift();
+  drawChart();
+};
+
+function drawChart() {
+  const c = $('chart'), ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (allocHistory.length < 2) return;
+  const min = Math.min(...allocHistory), max = Math.max(...allocHistory), span = Math.max(max - min, 1);
+  const pad = 6, w = c.width, h = c.height - pad * 2;
+  ctx.beginPath();
+  allocHistory.forEach((v, i) => {
+    const x = (i / 59) * w, y = pad + h - ((v - min) / span) * h;
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = '#4fb3a9'; ctx.lineWidth = 2; ctx.stroke();
+}
+
+// ---------- WebSocket ----------
+let ws = null;
+
+function logLine(parts, sys = false) {
+  const div = document.createElement('div');
+  div.className = 'msg' + (sys ? ' sys' : '');
+  for (const [cls, text] of parts) {
+    const span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = text; // textContent — захист від XSS
+    div.appendChild(span);
+  }
+  const log = $('log');
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+const sysLine = text => logLine([[null, text]], true);
+
+function setConnected(on) {
+  $('connect').disabled = on;
+  $('disconnect').disabled = !on;
+  $('room').disabled = on;
+  $('name').disabled = on;
+  $('text').disabled = !on;
+  $('send').disabled = !on;
+  if (on) $('text').focus();
+}
+
+$('connect').onclick = () => {
+  const room = $('room').value;
+  const params = new URLSearchParams({ room });
+  if ($('name').value.trim()) params.set('name', $('name').value.trim());
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/api/v1/ws?${params}`);
+  setStatus($('ws-status'), 'wait', 'підключення…');
+
+  ws.onopen = () => {
+    setStatus($('ws-status'), 'on', 'кімната ' + room);
+    setConnected(true);
+    sysLine(`Підключено до кімнати [${room}]`);
+  };
+  ws.onmessage = e => {
+    let m;
+    try { m = JSON.parse(e.data); } catch { return sysLine(e.data); }
+    const t = new Date(m.time).toLocaleTimeString('uk');
+    logLine([['t', t + ' '], ['r', `[${m.room}] `], ['s', m.sender + ': '], [null, m.text]]);
+  };
+  ws.onclose = e => {
+    setStatus($('ws-status'), 'off', 'відключено');
+    setConnected(false);
+    sysLine(`З'єднання закрито (код ${e.code})`);
+    ws = null;
+  };
+};
+
+$('disconnect').onclick = () => ws && ws.close(1000, 'bye');
+
+$('send-form').onsubmit = e => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({ text }));
+  $('text').value = '';
+};
+</script>
+</body>
+</html>
